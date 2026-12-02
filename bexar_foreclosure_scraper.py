@@ -1,21 +1,30 @@
 """
-Bexar County Foreclosure Scraper - v20
-Changes from v19:
-- Page 2+ now advances by clicking the site's Next button (same session as page 1)
-  and only falls back to loading the offset URL if the click fails
-- Logs any HTTP 4xx/5xx from publicsearch.us background requests (shows blocks)
-- Logs button labels on the page if the Next button can't be found
+Bexar County Foreclosure Scraper - v21
 
-Changes from v18:
-- scrape_page_with_retry now logs URL, title, tr count, first 500 chars of body,
-  and saves a screenshot (debug_page{N}_attempt{M}.png) when 0 data rows come back
-- Realistic user agent + locale on the browser contexts (headless Chromium
-  otherwise announces itself as "HeadlessChrome")
-- 5 second pause between result pages
-- If a results page fails before the stop date is reached, the run is flagged
-  INCOMPLETE: rows already scraped are still processed, then the script raises
-  at the end so the GitHub Actions run goes red instead of looking fine
-- All sheet columns A-Y unchanged
+Changes from v20:
+- REMOVED: BatchData (skip trace + property lookup), doc number capture, and all
+  trustee-related logic. Column G stays in the sheet, blank. Columns S-X
+  (phone / email / equity / AVM / loan / potential) are no longer filled.
+- NEW: CAD backfill. After the normal scrape, every row with CAD Match = NO is
+  re-tried against the Bexar CAD site and only BLANK cells are filled in
+  (owner, mailing address, appraised value, last sale date, property type).
+  Existing values are never overwritten.
+    * soonest auction first, skips DEAD rows and auctions that already passed
+    * max 10 tries per row (tracked in Z "Backfill Tries" / AA "Last Backfill")
+    * at most BACKFILL_LIMIT rows per run (default 40)
+    * if CAD says LLC / non-single-family / under $80k the row is marked DEAD
+      (only if DK Status is blank; otherwise it is left alone and logged)
+- NEW: RUN_MODE env var. "full" (default) = county scrape + backfill.
+  "backfill" = skip the county scrape, only fix incomplete rows.
+- NEW: CAD circuit breaker. If the CAD site can't be used 3 times in a row, CAD
+  is switched off for the rest of the run (no more 40-second waits per address),
+  rows are still created, and the run fails loudly at the end.
+- NEW: CAD diagnostics (URL, title, page text, screenshot) when CAD can't be used.
+- NEW: Address matching uses house number + first street word + zip, so
+  "8013 FOREST BRIDGE" and "8013 FOREST BRG" are treated as the same house.
+  Same address twice in one run no longer creates two rows.
+- Kept from v20: Next-button paging, county page diagnostics, loud failure on an
+  incomplete county scrape.
 """
 
 import os
@@ -36,12 +45,19 @@ load_dotenv()
 CREDENTIALS_FILE   = os.environ["GOOGLE_SHEETS_CREDENTIALS"]
 SHEET_ID           = os.environ.get("SHEET_ID", "1Z9l13Z62LuTJy2hP3ttlYJyWfK253eMvvtWQ5D0iLKo")
 ZAPIER_WEBHOOK_URL = os.environ.get("ZAPIER_WEBHOOK_URL", "")
-BATCHDATA_TOKEN    = os.environ.get("BATCHDATA_API_TOKEN", "")
+RUN_MODE           = os.environ.get("RUN_MODE", "full").strip().lower()
+if RUN_MODE not in ("full", "backfill"):
+    RUN_MODE = "full"
+
 SHEET_TAB          = "Sheet1"
 REFILE_TAB         = "Refile Log"
 MAX_DAYS_BACK      = 30
 MIN_APPRAISAL      = 80000
 PAGE_DELAY_SECONDS = 5
+
+MAX_BACKFILL_TRIES   = 10
+MAX_BACKFILL_PER_RUN = int(os.environ.get("BACKFILL_LIMIT", "40") or "40")
+CAD_FAIL_LIMIT       = 3
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -68,6 +84,9 @@ STREET_SUFFIXES = {
     "WALK", "WELL", "WELLS", "ESTATES", "ESTATE", "LAKES", "LAKE",
     "SHORES", "SHORE", "CHASE", "COMMON", "COMMONS", "CROSSING",
 }
+
+DIRECTIONALS = {"N", "S", "E", "W", "NE", "NW", "SE", "SW",
+                "NORTH", "SOUTH", "EAST", "WEST"}
 
 LLC_KEYWORDS = {
     "LLC", "INC", "CORP", "CORPORATION", "LP", "LTD", "LIMITED",
@@ -112,9 +131,27 @@ def parse_address(full_address):
     return street.strip().upper(), city.strip(), state.strip(), zip_.strip()
 
 
+def match_key(street, zip_=""):
+    """
+    Key used to decide whether two filings are the same house.
+    house number + first street-name word (directionals ignored) + 5-digit zip.
+    '8013 FOREST BRIDGE' and '8013 FOREST BRG' both -> '8013|FOREST|78233'.
+    """
+    tokens = street.upper().replace(",", " ").split()
+    if not tokens:
+        return ""
+    house = tokens[0]
+    name  = ""
+    for t in tokens[1:]:
+        if t in DIRECTIONALS:
+            continue
+        name = t
+        break
+    z = re.sub(r"\D", "", zip_ or "")[:5]
+    return f"{house}|{name}|{z}"
+
+
 def strip_street_suffix(street):
-    DIRECTIONALS = {"N", "S", "E", "W", "NE", "NW", "SE", "SW",
-                    "NORTH", "SOUTH", "EAST", "WEST"}
     tokens = street.upper().split()
     while tokens and tokens[-1] in STREET_SUFFIXES:
         tokens = tokens[:-1]
@@ -164,268 +201,12 @@ def goto_with_retry(page, url, retries=3, delay=5):
     return False
 
 
-def calc_potential(equity_pct_str):
-    if not equity_pct_str:
-        return ""
-    try:
-        eq = float(str(equity_pct_str).replace("%", "").strip())
-        if eq < 25:
-            return "Sub-To"
-        elif eq > 50:
-            return "Wholesale"
-        else:
-            return "Both"
-    except Exception:
-        return ""
+def cell_at(row, idx):
+    return row[idx].strip() if len(row) > idx else ""
 
 
 # ─────────────────────────────────────────────
-# BatchData API helpers  (unchanged from v17)
-# ─────────────────────────────────────────────
-
-def _batchdata_post(endpoint, payload):
-    if not BATCHDATA_TOKEN:
-        log.warning("  BatchData: BATCHDATA_API_TOKEN not set — skipping")
-        return None
-    try:
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"https://api.batchdata.com/api/v1/{endpoint}",
-            data=data,
-            headers={
-                "Content-Type": "application/json",
-                "X-API-Key": BATCHDATA_TOKEN,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
-        log.warning(f"  BatchData API error ({endpoint}): {e}")
-        return None
-
-
-def skip_trace_address(street, city, state, zip_):
-    result = {"phone": "", "email": "", "dnc": "", "owner_name": "", "mailing_address": ""}
-
-    resp = _batchdata_post("property/skip-trace", {
-        "requests": [{
-            "propertyAddress": {
-                "address": street.title(),
-                "city":    city.title() if city else "San Antonio",
-                "state":   state or "TX",
-                "zip":     zip_ or "",
-            }
-        }]
-    })
-
-    if not resp:
-        return result
-
-    results = resp.get("results", [])
-    if not results:
-        log.info(f"  BatchData skip trace: no results for {street}")
-        return result
-
-    persons = results[0].get("personDetails", [])
-
-    mobile_phones  = []
-    other_phones   = []
-    emails         = []
-    dnc_flag       = False
-
-    for person in persons:
-        for phone in person.get("phones", []):
-            number     = phone.get("number", "")
-            phone_type = phone.get("type", "").lower()
-            is_dnc     = phone.get("dnc", False) or phone.get("dncRegistered", False)
-
-            digits = re.sub(r"\D", "", number)
-            if len(digits) == 11 and digits.startswith("1"):
-                digits = digits[1:]
-            if len(digits) != 10:
-                continue
-
-            if is_dnc:
-                dnc_flag = True
-
-            if "mobile" in phone_type or "cell" in phone_type:
-                mobile_phones.append(digits)
-            else:
-                other_phones.append(digits)
-
-        for email in person.get("emails", []):
-            addr = email.get("address", "") or email.get("email", "") or (
-                email if isinstance(email, str) else ""
-            )
-            if addr and "@" in addr:
-                emails.append(addr)
-
-    result["phone"] = mobile_phones[0] if mobile_phones else (
-                      other_phones[0]  if other_phones  else "")
-    result["email"] = emails[0] if emails else ""
-    result["dnc"]   = "YES" if dnc_flag else "NO"
-
-    if persons:
-        first      = persons[0]
-        first_name = first.get("firstName", "") or first.get("first_name", "")
-        last_name  = first.get("lastName",  "") or first.get("last_name",  "")
-        result["owner_name"] = f"{first_name} {last_name}".strip()
-
-        addresses = first.get("addresses", [])
-        if addresses:
-            a = addresses[0]
-            m_street = a.get("street", "") or a.get("streetAddress", "")
-            m_city   = a.get("city", "")
-            m_state  = a.get("state", "")
-            m_zip    = a.get("zip", "") or a.get("postalCode", "")
-            if m_street:
-                result["mailing_address"] = (
-                    f"{m_street}, {m_city}, {m_state} {m_zip}".strip(", ")
-                )
-
-    log.info(
-        f"  BatchData skip trace: {street} -> "
-        f"phone={result['phone'] or 'none'} | "
-        f"email={result['email'] or 'none'} | "
-        f"owner={result['owner_name'] or 'none'} | "
-        f"dnc={result['dnc']}"
-    )
-    return result
-
-
-def property_lookup(street, city, state, zip_):
-    result = {"equity_pct": "", "avm_value": "", "loan_balance": ""}
-
-    resp = _batchdata_post("property/search", {
-        "requests": [{
-            "propertyAddress": {
-                "address": street.title(),
-                "city":    city.title() if city else "San Antonio",
-                "state":   state or "TX",
-                "zip":     zip_ or "",
-            }
-        }]
-    })
-
-    if not resp:
-        return result
-
-    results = resp.get("results", [])
-    if not results:
-        return result
-
-    prop = results[0]
-
-    financial = (
-        prop.get("financial") or
-        prop.get("financialData") or
-        prop.get("mortgage") or
-        {}
-    )
-
-    valuation = (
-        prop.get("valuation") or
-        prop.get("avm") or
-        prop.get("value") or
-        {}
-    )
-
-    eq_pct = (
-        financial.get("equityPercent") or
-        financial.get("equity_percent") or
-        financial.get("estimatedEquityPercent") or
-        prop.get("equityPercent") or
-        prop.get("equity_percent") or
-        ""
-    )
-
-    avm = (
-        valuation.get("estimatedValue") or
-        valuation.get("value") or
-        valuation.get("avm") or
-        prop.get("estimatedValue") or
-        prop.get("avm") or
-        ""
-    )
-
-    loan = (
-        financial.get("openLoanAmount") or
-        financial.get("loanBalance") or
-        financial.get("estimatedLoanBalance") or
-        financial.get("totalOpenLienAmount") or
-        prop.get("openLoanAmount") or
-        prop.get("loanBalance") or
-        ""
-    )
-
-    if eq_pct:
-        try:
-            result["equity_pct"] = f"{round(float(eq_pct))}%"
-        except Exception:
-            result["equity_pct"] = str(eq_pct)
-
-    if avm:
-        try:
-            result["avm_value"] = f"${int(float(avm)):,}"
-        except Exception:
-            result["avm_value"] = str(avm)
-
-    if loan:
-        try:
-            result["loan_balance"] = f"${int(float(loan)):,}"
-        except Exception:
-            result["loan_balance"] = str(loan)
-
-    sale_history = (
-        prop.get("saleHistory") or
-        prop.get("lastSale") or
-        prop.get("transactionHistory") or
-        []
-    )
-    if isinstance(sale_history, list) and sale_history:
-        last = sale_history[0]
-        sale_date_raw = (
-            last.get("saleDate") or last.get("recordingDate") or
-            last.get("date") or ""
-        )
-        if sale_date_raw:
-            try:
-                from datetime import datetime as _dt
-                for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y%m%d"):
-                    try:
-                        result["last_sale_date"] = _dt.strptime(
-                            str(sale_date_raw)[:10], fmt
-                        ).strftime("%m/%d/%Y")
-                        break
-                    except Exception:
-                        pass
-            except Exception:
-                result["last_sale_date"] = str(sale_date_raw)
-
-    assessed = (
-        prop.get("assessedValue") or
-        prop.get("taxAssessedValue") or
-        financial.get("assessedValue") or
-        ""
-    )
-    if assessed:
-        try:
-            result["appraised_value"] = f"${int(float(assessed)):,}"
-        except Exception:
-            result["appraised_value"] = str(assessed)
-
-    log.info(
-        f"  BatchData property lookup: {street} -> "
-        f"equity={result['equity_pct'] or 'n/a'} | "
-        f"avm={result['avm_value'] or 'n/a'} | "
-        f"loan={result['loan_balance'] or 'n/a'}"
-    )
-    return result
-
-
-# ─────────────────────────────────────────────
-# Zapier webhook ping  (unchanged)
+# Zapier webhook ping
 # ─────────────────────────────────────────────
 
 def ping_zapier(row_data: dict):
@@ -448,10 +229,67 @@ def ping_zapier(row_data: dict):
 
 
 # ─────────────────────────────────────────────
-# Bexar CAD Lookup  (unchanged from v17)
+# Bexar CAD Lookup
 # ─────────────────────────────────────────────
+# cad_lookup returns:
+#   dict with data  -> found
+#   {}              -> no data (miss, or CAD site unusable)
+#   None            -> disqualified (LLC / non-single-family / below min value)
+
+CAD_STATE = {"fails": 0, "disabled": False, "last_call_infra_fail": False}
+
+
+def cad_infra_ok():
+    CAD_STATE["fails"] = 0
+
+
+def cad_infra_fail(page, why):
+    """The CAD site itself couldn't be used (not just 'no match for this address')."""
+    CAD_STATE["fails"] += 1
+    CAD_STATE["last_call_infra_fail"] = True
+    n = CAD_STATE["fails"]
+    log.warning(f"  CAD SITE PROBLEM ({n}/{CAD_FAIL_LIMIT}): {why}")
+    try:
+        body = page.locator("body").inner_text()[:400].replace("\n", " | ")
+        log.warning(f"  DIAG CAD url={page.url} | title={page.title()}")
+        log.warning(f"  DIAG CAD body: {body}")
+        page.screenshot(path=f"debug_cad_fail{n}.png", full_page=True)
+    except Exception as e:
+        log.warning(f"  DIAG CAD failed: {e}")
+    if n >= CAD_FAIL_LIMIT:
+        CAD_STATE["disabled"] = True
+        log.error(
+            f"  CAD circuit breaker OPEN: {CAD_FAIL_LIMIT} failures in a row. "
+            f"CAD lookups are switched off for the rest of this run. "
+            f"Rows will still be created and can be backfilled later."
+        )
+
+
+def cad_search(page, term):
+    """Type a term into the CAD search box and press Enter. Returns True if it worked."""
+    selectors = ["input[name='PropertySearch']", "#PropertySearch",
+                 "input[type='text']", "input.search"]
+    for i, selector in enumerate(selectors):
+        try:
+            sb = page.locator(selector).first
+            sb.wait_for(timeout=10000 if i == 0 else 4000)
+            sb.fill(term)
+            page.keyboard.press("Enter")
+            page.wait_for_load_state("networkidle", timeout=30000)
+            time.sleep(2)
+            return True
+        except Exception:
+            continue
+    return False
+
 
 def cad_lookup(page, street):
+    CAD_STATE["last_call_infra_fail"] = False
+
+    if CAD_STATE["disabled"]:
+        log.info(f"  CAD skipped (circuit breaker open): {street}")
+        return {}
+
     search_term = strip_street_suffix(street)
     if not search_term:
         log.warning(f"  CAD: Could not build search term from '{street}'")
@@ -460,25 +298,15 @@ def cad_lookup(page, street):
     log.info(f"  CAD lookup: '{search_term}'")
 
     try:
-        if not goto_with_retry(page, CAD_SEARCH_URL):
-            log.warning("  CAD: Could not load search page")
+        if not goto_with_retry(page, CAD_SEARCH_URL, retries=2, delay=3):
+            cad_infra_fail(page, "could not load the CAD search page")
             return {}
 
-        for selector in ["input[name='PropertySearch']", "input[type='text']",
-                         "#PropertySearch", "input.search"]:
-            try:
-                sb = page.locator(selector).first
-                sb.wait_for(timeout=10000)
-                sb.fill(search_term)
-                page.keyboard.press("Enter")
-                page.wait_for_load_state("networkidle", timeout=30000)
-                time.sleep(2)
-                break
-            except Exception:
-                continue
-        else:
-            log.warning(f"  CAD: Could not find search input for '{search_term}'")
+        if not cad_search(page, search_term):
+            cad_infra_fail(page, f"could not find/use the search input for '{search_term}'")
             return {}
+
+        cad_infra_ok()
 
         results_text = page.locator("body").inner_text()
         if "0 of 0" in results_text or "no results" in results_text.lower():
@@ -533,19 +361,8 @@ def cad_lookup(page, street):
                 if fallback_term != search_term:
                     log.info(f"  CAD: No match, trying fallback '{fallback_term}'")
                     try:
-                        goto_with_retry(page, CAD_SEARCH_URL)
-                        for selector in ["input[name='PropertySearch']",
-                                         "input[type='text']", "#PropertySearch"]:
-                            try:
-                                sb = page.locator(selector).first
-                                sb.wait_for(timeout=8000)
-                                sb.fill(fallback_term)
-                                page.keyboard.press("Enter")
-                                page.wait_for_load_state("networkidle", timeout=30000)
-                                time.sleep(2)
-                                break
-                            except Exception:
-                                continue
+                        if goto_with_retry(page, CAD_SEARCH_URL, retries=2, delay=3):
+                            cad_search(page, fallback_term)
                         fb_status = try_match_rows(page.locator("table tr").all())
                         if fb_status == "LLC":
                             return None
@@ -690,20 +507,35 @@ def get_refile_log(wb):
         return relog
 
 
+def ensure_backfill_columns(sheet):
+    """Make sure columns Z (Backfill Tries) and AA (Last Backfill) exist."""
+    try:
+        if sheet.col_count < 27:
+            sheet.add_cols(27 - sheet.col_count)
+        hdr = sheet.row_values(1)
+        if cell_at(hdr, 25) == "" or cell_at(hdr, 26) == "":
+            sheet.update(range_name="Z1:AA1",
+                         values=[["Backfill Tries", "Last Backfill"]])
+            log.info("  Added headers Z1 'Backfill Tries' and AA1 'Last Backfill'")
+    except Exception as e:
+        log.warning(f"  Could not prepare backfill columns: {e}")
+
+
 def get_existing_data(sheet):
     rows      = sheet.get_all_values()
     existing  = {}
     all_dates = []
 
     for i, row in enumerate(rows[1:], start=2):
-        street = row[0].strip().upper() if len(row) > 0 else ""
+        street = cell_at(row, 0).upper()
         if not street:
             continue
-        recorded_date = row[4].strip() if len(row) > 4 else ""
-        auction_date  = row[5].strip() if len(row) > 5 else ""
-        dk_status     = row[8].strip().upper() if len(row) > 8 else ""
+        zip_          = cell_at(row, 3)
+        recorded_date = cell_at(row, 4)
+        auction_date  = cell_at(row, 5)
+        dk_status     = cell_at(row, 8).upper()
 
-        existing[street] = {
+        existing[match_key(street, zip_)] = {
             "row_index":     i,
             "dk_status":     dk_status,
             "recorded_date": recorded_date,
@@ -728,16 +560,14 @@ def log_refile(refile_sheet, address, old_rec, new_rec,
     time.sleep(1)
 
 
-def build_row(address, recorded_date, sale_date, bexar_id, cad_data,
-              phone="", email="", equity_pct="", avm_value="", loan_balance="",
-              doc_number=""):
+def build_row(address, recorded_date, sale_date, bexar_id, cad_data):
     """
-    Build the 25-column row list (A through Y).
-    Y = Doc Number (Bexar County actual doc number, e.g. 20260500129)
+    Build the 24-column row list (A through X).
+    G (trustee) and S-X (phone/email/equity/AVM/loan/potential) are left blank
+    so every column keeps its position.
     """
     street, city, state, zip_ = parse_address(address)
     cad_match = "YES" if cad_data.get("owner_name") else "NO"
-    potential = calc_potential(equity_pct)
 
     return [
         street,                               # A
@@ -746,7 +576,7 @@ def build_row(address, recorded_date, sale_date, bexar_id, cad_data,
         zip_,                                 # D
         recorded_date,                        # E
         sale_date,                            # F
-        "",                                   # G  Substitute Trustee (filled by trustee_lookup.py)
+        "",                                   # G  (trustee — no longer filled)
         "Active",                             # H
         "",                                   # I  DK Status
         bexar_id,                             # J  Internal BEXAR ID
@@ -758,66 +588,64 @@ def build_row(address, recorded_date, sale_date, bexar_id, cad_data,
         cad_data.get("property_type", ""),    # P
         str(days_until_auction(sale_date)),   # Q  Days Until Auction
         cad_match,                            # R  CAD Match
-        phone,                                # S  Seller Phone
-        email,                                # T  Seller Email
-        equity_pct,                           # U  Estimated Equity %
-        avm_value,                            # V  Estimated Value (AVM)
-        loan_balance,                         # W  Loan Balance
-        potential,                            # X  Potential (Sub-To/Wholesale/Both)
-        doc_number,                           # Y  Doc Number (for trustee lookup)
+        "",                                   # S  Seller Phone
+        "",                                   # T  Seller Email
+        "",                                   # U  Estimated Equity %
+        "",                                   # V  Estimated Value
+        "",                                   # W  Loan Balance
+        "",                                   # X  Potential
     ]
 
 
 def row_to_webhook_payload(row):
     return {
-        "street":            row[0],
-        "city":              row[1],
-        "state":             row[2],
-        "zip":               row[3],
-        "recorded_date":     row[4],
-        "sale_date":         row[5],
-        "status":            row[7],
-        "dk_status":         row[8],
-        "bexar_id":          row[9],
-        "owner_name":        row[10],
-        "mailing_address":   row[11],
-        "appraised_value":   row[12],
-        "last_sale_date":    row[13],
-        "property_type":     row[15],
+        "street":             row[0],
+        "city":               row[1],
+        "state":              row[2],
+        "zip":                row[3],
+        "recorded_date":      row[4],
+        "sale_date":          row[5],
+        "status":             row[7],
+        "dk_status":          row[8],
+        "bexar_id":           row[9],
+        "owner_name":         row[10],
+        "mailing_address":    row[11],
+        "appraised_value":    row[12],
+        "last_sale_date":     row[13],
+        "property_type":      row[15],
         "days_until_auction": row[16],
-        "cad_match":         row[17],
-        "seller_phone":      row[18],
-        "seller_email":      row[19],
-        "equity_pct":        row[20],
-        "avm_value":         row[21],
-        "loan_balance":      row[22],
-        "potential":         row[23],
-        "doc_number":        row[24],
+        "cad_match":          row[17],
+        "seller_phone":       row[18],
+        "seller_email":       row[19],
+        "equity_pct":         row[20],
+        "avm_value":          row[21],
+        "loan_balance":       row[22],
+        "potential":          row[23],
     }
 
 
-def append_row(sheet, address, recorded_date, sale_date, bexar_id, cad_data,
-               phone="", email="", equity_pct="", avm_value="", loan_balance="",
-               doc_number=""):
-    row = build_row(address, recorded_date, sale_date, bexar_id, cad_data,
-                    phone, email, equity_pct, avm_value, loan_balance, doc_number)
+def append_row(sheet, address, recorded_date, sale_date, bexar_id, cad_data):
+    row = build_row(address, recorded_date, sale_date, bexar_id, cad_data)
     sheet.append_row(row, value_input_option="USER_ENTERED")
     log.info(
         f"  New row: {row[0]} | {recorded_date} | {row[9]} | "
-        f"doc={doc_number or 'none'} | owner={row[10] or 'none'} | "
-        f"phone={phone or 'none'} | equity={equity_pct or 'n/a'}"
+        f"owner={row[10] or 'none'} | CAD match={row[17]}"
     )
     time.sleep(2)
     ping_zapier(row_to_webhook_payload(row))
 
 
 def reset_dead_row(sheet, row_index, address, recorded_date, sale_date,
-                   bexar_id, cad_data, phone="", email="",
-                   equity_pct="", avm_value="", loan_balance="", doc_number=""):
-    row = build_row(address, recorded_date, sale_date, bexar_id, cad_data,
-                    phone, email, equity_pct, avm_value, loan_balance, doc_number)
-    cell_range = f"A{row_index}:Y{row_index}"
-    sheet.update(cell_range, [row], value_input_option="USER_ENTERED")
+                   bexar_id, cad_data):
+    row = build_row(address, recorded_date, sale_date, bexar_id, cad_data)
+    sheet.batch_update(
+        [
+            {"range": f"A{row_index}:X{row_index}", "values": [row]},
+            # fresh start for the backfill counter
+            {"range": f"Z{row_index}:AA{row_index}", "values": [["0", ""]]},
+        ],
+        value_input_option="USER_ENTERED",
+    )
     log.info(f"  Reset DEAD row {row_index}: {row[0]} | {recorded_date} | {row[9]}")
     time.sleep(2)
     ping_zapier(row_to_webhook_payload(row))
@@ -845,6 +673,168 @@ def update_dates_and_reset_dk(sheet, row_index, recorded_date, sale_date):
     sheet.update_cell(row_index, 17, dua)
     time.sleep(1)
     log.info(f"  Updated dates + reset DK1 row {row_index}: {recorded_date} / {sale_date}")
+
+
+# ─────────────────────────────────────────────
+# CAD backfill: re-try rows where CAD Match = NO
+# ─────────────────────────────────────────────
+
+def backfill_cad(sheet, refile_sheet, cad_page):
+    stats = {
+        "candidates": 0, "processed": 0, "filled": 0,
+        "still_missing": 0, "disqualified": 0, "deferred": 0, "exhausted": 0,
+    }
+
+    if CAD_STATE["disabled"]:
+        log.error("BACKFILL skipped: CAD circuit breaker is already open this run.")
+        return stats
+
+    rows  = sheet.get_all_values()
+    today = datetime.now().date()
+
+    candidates = []
+    exhausted  = []
+
+    for i, row in enumerate(rows[1:], start=2):
+        street = cell_at(row, 0).upper()
+        if not street:
+            continue
+        if cell_at(row, 17).upper() != "NO":        # R: CAD Match
+            continue
+        dk = cell_at(row, 8).upper()                 # I: DK Status
+        if dk == "DEAD":
+            continue
+        auction_str = cell_at(row, 5)                # F: Auction date
+        auction     = parse_date(auction_str)
+        if auction and auction.date() < today:
+            continue                                 # auction already happened
+
+        tries_raw = cell_at(row, 25)                 # Z: Backfill Tries
+        tries     = int(tries_raw) if tries_raw.isdigit() else 0
+        if tries >= MAX_BACKFILL_TRIES:
+            exhausted.append(street)
+            continue
+
+        candidates.append({
+            "row_index":   i,
+            "row":         row,
+            "street":      street,
+            "dk":          dk,
+            "rec":         cell_at(row, 4),
+            "auction":     auction,
+            "auction_str": auction_str,
+            "tries":       tries,
+        })
+
+    candidates.sort(key=lambda c: (c["auction"] is None, c["auction"] or datetime.max))
+    stats["candidates"] = len(candidates)
+    stats["exhausted"]  = len(exhausted)
+
+    log.info("=" * 60)
+    log.info(
+        f"BACKFILL: {len(candidates)} row(s) need CAD data "
+        f"(doing up to {MAX_BACKFILL_PER_RUN} this run, soonest auction first)"
+    )
+    log.info("=" * 60)
+
+    batch = candidates[:MAX_BACKFILL_PER_RUN]
+
+    for n, c in enumerate(batch, start=1):
+        if CAD_STATE["disabled"]:
+            log.error("BACKFILL stopping early: CAD circuit breaker opened.")
+            break
+
+        row_idx = c["row_index"]
+        street  = c["street"]
+        row     = c["row"]
+        log.info(f"BACKFILL [{n}/{len(batch)}] row {row_idx}: {street}")
+
+        cad_data = cad_lookup(cad_page, street)
+
+        if CAD_STATE["last_call_infra_fail"]:
+            # The CAD site had a problem, not this address. Don't burn a try.
+            continue
+
+        stamp   = datetime.now().strftime("%m/%d/%Y")
+        updates = []
+
+        if cad_data is None:
+            # Disqualified: LLC / non-single-family / below minimum value
+            if c["dk"] == "":
+                updates.append({"range": f"I{row_idx}", "values": [["DEAD"]]})
+                action = "Backfill: CAD says LLC/non-SF/below min value — marked DEAD"
+            else:
+                action = (f"Backfill: CAD says LLC/non-SF/below min value — "
+                          f"DK status left as {c['dk']}")
+            updates.append({"range": f"Z{row_idx}:AA{row_idx}",
+                            "values": [[str(MAX_BACKFILL_TRIES), stamp]]})
+            try:
+                log_refile(refile_sheet, street, c["rec"], c["rec"],
+                           c["auction_str"], c["auction_str"], c["dk"], action)
+            except Exception as e:
+                log.warning(f"  Refile log write failed: {e}")
+            log.info(f"  BACKFILL: {action}")
+            stats["disqualified"] += 1
+
+        elif cad_data == {}:
+            updates.append({"range": f"Z{row_idx}:AA{row_idx}",
+                            "values": [[str(c["tries"] + 1), stamp]]})
+            log.info(f"  BACKFILL: still no CAD data (try {c['tries'] + 1}/{MAX_BACKFILL_TRIES})")
+            stats["still_missing"] += 1
+
+        else:
+            # Fill ONLY blank cells. Never overwrite anything already there.
+            fields = [
+                ("owner_name",      10, "K"),
+                ("mailing_address", 11, "L"),
+                ("appraised_value", 12, "M"),
+                ("last_sale_date",  13, "N"),
+                ("property_type",   15, "P"),
+            ]
+            filled = []
+            for key, idx, letter in fields:
+                new_val = cad_data.get(key, "")
+                if new_val and not cell_at(row, idx):
+                    updates.append({"range": f"{letter}{row_idx}", "values": [[new_val]]})
+                    filled.append(key)
+            if cad_data.get("owner_name"):
+                updates.append({"range": f"R{row_idx}", "values": [["YES"]]})
+            updates.append({"range": f"Z{row_idx}:AA{row_idx}",
+                            "values": [[str(c["tries"] + 1), stamp]]})
+            if cad_data.get("owner_name"):
+                log.info(f"  BACKFILL: filled {', '.join(filled) or 'nothing new'} — CAD Match -> YES")
+                stats["filled"] += 1
+            else:
+                log.info("  BACKFILL: CAD returned no owner name — leaving CAD Match as NO")
+                stats["still_missing"] += 1
+
+        stats["processed"] += 1
+
+        if updates:
+            try:
+                sheet.batch_update(updates, value_input_option="USER_ENTERED")
+            except Exception as e:
+                log.warning(f"  BACKFILL: sheet write failed for row {row_idx}: {e}")
+            time.sleep(2)
+
+    stats["deferred"] = stats["candidates"] - stats["processed"]
+
+    log.info("=" * 60)
+    log.info(
+        f"BACKFILL done. {stats['filled']} filled | "
+        f"{stats['still_missing']} still missing | "
+        f"{stats['disqualified']} disqualified | "
+        f"{stats['deferred']} left for next run | "
+        f"{stats['exhausted']} gave up after {MAX_BACKFILL_TRIES} tries"
+    )
+    if exhausted:
+        log.warning(
+            f"  Needs manual review ({MAX_BACKFILL_TRIES} failed tries): "
+            f"{', '.join(exhausted[:20])}"
+            f"{' ...' if len(exhausted) > 20 else ''}"
+        )
+    log.info("=" * 60)
+    return stats
 
 
 # ─────────────────────────────────────────────
@@ -1011,23 +1001,6 @@ def scrape_foreclosures(most_recent_date):
                         done = True
                         break
 
-                    # ── Grab the internal doc URL ID from the row link ──
-                    # The DOC NUMBER column text (e.g. 20260500137) is NOT the URL ID.
-                    # The actual doc URL uses a different internal ID (e.g. 314212563).
-                    # We grab it from the href of the clickable link in the row.
-                    doc_number = ""
-                    try:
-                        links = row.locator("a").all()
-                        for link in links:
-                            href = link.get_attribute("href") or ""
-                            m = re.search(r"/doc/(\d+)", href)
-                            if m:
-                                doc_number = m.group(1)
-                                break
-                    except Exception:
-                        pass
-                    # ─────────────────────────────────────────────────
-
                     address = ""
                     for val in reversed(cell_text):
                         if val and re.search(r"\d+\s+\w+", val):
@@ -1039,10 +1012,7 @@ def scrape_foreclosures(most_recent_date):
                             "address":       address,
                             "recorded_date": recorded_date,
                             "sale_date":     sale_date,
-                            "doc_number":    doc_number,
                         })
-                        if doc_number:
-                            log.info(f"  Captured doc URL ID: {doc_number} → {address}")
 
                 except Exception as e:
                     log.warning(f"  Row error: {e}")
@@ -1069,13 +1039,17 @@ def scrape_foreclosures(most_recent_date):
 
 def main():
     log.info("=" * 60)
-    log.info("Bexar County Foreclosure Scraper v20")
+    log.info(f"Bexar County Foreclosure Scraper v21  (mode: {RUN_MODE})")
     log.info("=" * 60)
+
+    problems = []
 
     try:
         wb           = get_workbook()
         sheet        = get_main_sheet(wb)
         refile_sheet = get_refile_log(wb)
+
+        ensure_backfill_columns(sheet)
 
         existing, most_recent = get_existing_data(sheet)
         log.info(
@@ -1083,7 +1057,11 @@ def main():
             f"Most recent date: {most_recent.strftime('%m/%d/%Y') if most_recent else 'none'}"
         )
 
-        foreclosures, incomplete = scrape_foreclosures(most_recent)
+        if RUN_MODE == "backfill":
+            log.info("Backfill-only mode: skipping the county foreclosure scrape.")
+            foreclosures, incomplete = [], False
+        else:
+            foreclosures, incomplete = scrape_foreclosures(most_recent)
         log.info(f"Records to process: {len(foreclosures)}")
 
         new_count    = 0
@@ -1101,15 +1079,18 @@ def main():
 
             for f in foreclosures:
                 street, city, state, zip_ = parse_address(f["address"])
-                key = street.strip().upper()
+                key = match_key(street, zip_)
                 if not key:
                     continue
 
-                doc_number = f.get("doc_number", "")
-                row_data   = existing.get(key)
+                row_data = existing.get(key)
 
                 # ── DUPLICATE ──────────────────────────────────────────
                 if row_data is not None:
+                    if row_data["row_index"] is None:
+                        log.info(f"  Skip (already added earlier this run): {street}")
+                        continue
+
                     existing_rec     = row_data["recorded_date"]
                     existing_auction = row_data["auction_date"]
                     new_rec          = f["recorded_date"]
@@ -1137,26 +1118,10 @@ def main():
                                        "Kept DEAD — LLC/non-SF/below min value")
                             skipped += 1
                         else:
-                            st_data  = skip_trace_address(street, city, state, zip_)
-                            pl_data  = property_lookup(street, city, state, zip_)
-                            if cad_data == {}:
-                                cad_data = {
-                                    "owner_name":      st_data.get("owner_name", ""),
-                                    "mailing_address": st_data.get("mailing_address", ""),
-                                    "appraised_value": pl_data.get("appraised_value", ""),
-                                    "last_sale_date":  pl_data.get("last_sale_date", ""),
-                                    "property_type":   "",
-                                }
                             bexar_id = generate_bexar_id(street, new_rec)
                             reset_dead_row(
                                 sheet, row_index, f["address"],
                                 new_rec, new_auction, bexar_id, cad_data,
-                                phone=st_data["phone"],
-                                email=st_data["email"],
-                                equity_pct=pl_data["equity_pct"],
-                                avm_value=pl_data["avm_value"],
-                                loan_balance=pl_data["loan_balance"],
-                                doc_number=doc_number,
                             )
                             log_refile(refile_sheet, street, existing_rec, new_rec,
                                        existing_auction, new_auction, dk_status,
@@ -1187,50 +1152,53 @@ def main():
                         time.sleep(1)
                         continue
 
-                    st_data = skip_trace_address(street, city, state, zip_)
-                    pl_data = property_lookup(street, city, state, zip_)
-
                     if cad_data == {}:
-                        log.info(f"  CAD miss — filling from BatchData: {street}")
-                        cad_data = {
-                            "owner_name":      st_data.get("owner_name", ""),
-                            "mailing_address": st_data.get("mailing_address", ""),
-                            "appraised_value": pl_data.get("appraised_value", ""),
-                            "last_sale_date":  pl_data.get("last_sale_date", ""),
-                            "property_type":   "",
-                        }
+                        log.info(
+                            f"  CAD miss — creating row with address/dates only; "
+                            f"backfill will retry: {street}"
+                        )
 
                     bexar_id = generate_bexar_id(street, f["recorded_date"])
                     append_row(
                         sheet, f["address"], f["recorded_date"],
                         f["sale_date"], bexar_id, cad_data,
-                        phone=st_data["phone"],
-                        email=st_data["email"],
-                        equity_pct=pl_data["equity_pct"],
-                        avm_value=pl_data["avm_value"],
-                        loan_balance=pl_data["loan_balance"],
-                        doc_number=doc_number,
                     )
+                    existing[key] = {
+                        "row_index":     None,   # appended this run
+                        "dk_status":     "",
+                        "recorded_date": f["recorded_date"],
+                        "auction_date":  f["sale_date"],
+                    }
                     new_count += 1
 
                 time.sleep(2)
 
+            log.info("=" * 60)
+            log.info(
+                f"County scrape done. {new_count} new | {update_count} refiled | {skipped} skipped"
+            )
+            log.info("=" * 60)
+
+            # ── Backfill: retry every row where CAD Match = NO ──
+            backfill_cad(sheet, refile_sheet, cad_page)
+
             browser.close()
 
-        log.info("=" * 60)
-        log.info(
-            f"Done. {new_count} new | {update_count} refiled | {skipped} skipped"
-        )
-        log.info("=" * 60)
-
-        # Loud failure: rows we did get were saved above, but some filings
-        # newer than the stop date were never loaded. Fail the run so it shows red.
         if incomplete:
-            raise RuntimeError(
-                "INCOMPLETE RUN: a results page returned 0 rows before the stop "
-                "date was reached. Some recent filings were NOT scraped. "
-                "Check the DIAG lines and debug screenshots above."
+            problems.append(
+                "INCOMPLETE COUNTY SCRAPE: a results page returned 0 rows before the "
+                "stop date was reached, so some recent filings were NOT scraped "
+                "(check the DIAG lines and debug screenshots)"
             )
+        if CAD_STATE["disabled"]:
+            problems.append(
+                "CAD SITE UNUSABLE: the CAD search failed repeatedly so CAD data could "
+                "not be pulled this run (check the DIAG CAD lines and debug_cad screenshots)"
+            )
+
+        if problems:
+            # Everything that could be saved has been saved. Fail the run so it shows red.
+            raise RuntimeError(" || ".join(problems))
 
     except Exception as e:
         log.error(f"SCRAPER CRASHED: {e}")
