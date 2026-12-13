@@ -1,5 +1,14 @@
 """
-Bexar County Foreclosure Scraper - v21
+Bexar County Foreclosure Scraper - v22
+
+Changes from v21:
+- The county site (publicsearch.us) answers HTTP 403 to GitHub's servers. v22:
+    * clearly reports "COUNTY SITE BLOCKED THIS MACHINE (HTTP 403)" and stops
+      retrying immediately instead of burning ~4 minutes
+    * hides the obvious headless-browser giveaways (a long shot, not a guarantee)
+    * supports an optional PROXY_URL env var (county site only, CAD goes direct)
+    * runs unchanged on your own PC, where the county site does not block you
+- Backfill still runs even when the county scrape is blocked.
 
 Changes from v20:
 - REMOVED: BatchData (skip trace + property lookup), doc number capture, and all
@@ -33,6 +42,7 @@ import time
 import json
 import logging
 import urllib.request
+from urllib.parse import urlparse
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
@@ -58,6 +68,10 @@ PAGE_DELAY_SECONDS = 5
 MAX_BACKFILL_TRIES   = 10
 MAX_BACKFILL_PER_RUN = int(os.environ.get("BACKFILL_LIMIT", "40") or "40")
 CAD_FAIL_LIMIT       = 3
+
+# Optional proxy for the COUNTY site only, e.g. http://user:pass@host:port
+PROXY_URL    = os.environ.get("PROXY_URL", "").strip()
+COUNTY_STATE = {"blocked": False}
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -196,6 +210,9 @@ def goto_with_retry(page, url, retries=3, delay=5):
             return True
         except Exception as e:
             log.warning(f"  Page load attempt {attempt}/{retries} failed: {e}")
+            if COUNTY_STATE["blocked"] and "publicsearch.us" in url:
+                log.error("  County site returned 403 — not retrying (blocked).")
+                return False
             if attempt < retries:
                 time.sleep(delay)
     return False
@@ -203,6 +220,36 @@ def goto_with_retry(page, url, retries=3, delay=5):
 
 def cell_at(row, idx):
     return row[idx].strip() if len(row) > idx else ""
+
+
+def launch_browser(p, use_proxy=False):
+    kwargs = {
+        "headless": True,
+        "args": ["--disable-blink-features=AutomationControlled"],
+    }
+    if use_proxy and PROXY_URL:
+        u = urlparse(PROXY_URL)
+        proxy = {"server": f"{u.scheme}://{u.hostname}:{u.port}"}
+        if u.username:
+            proxy["username"] = u.username
+            proxy["password"] = u.password or ""
+        kwargs["proxy"] = proxy
+        log.info(f"  Using proxy {u.hostname}:{u.port} for the county site")
+    return p.chromium.launch(**kwargs)
+
+
+def new_context(browser):
+    context = browser.new_context(
+        viewport={"width": 1280, "height": 900},
+        user_agent=USER_AGENT,
+        locale="en-US",
+        timezone_id="America/Chicago",
+        extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+    )
+    context.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+    )
+    return context
 
 
 # ─────────────────────────────────────────────
@@ -946,18 +993,16 @@ def scrape_foreclosures(most_recent_date):
     log.info(f"Stop date: {stop_date.strftime('%m/%d/%Y')} (1 day lookback applied)")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 900},
-            user_agent=USER_AGENT,
-            locale="en-US",
-        )
+        browser = launch_browser(p, use_proxy=True)
+        context = new_context(browser)
         page    = context.new_page()
 
         def log_bad_response(resp):
             try:
                 if resp.status >= 400 and "publicsearch.us" in resp.url:
                     log.warning(f"  DIAG HTTP {resp.status} <- {resp.url[:160]}")
+                    if resp.status == 403:
+                        COUNTY_STATE["blocked"] = True
             except Exception:
                 pass
         page.on("response", log_bad_response)
@@ -1039,7 +1084,7 @@ def scrape_foreclosures(most_recent_date):
 
 def main():
     log.info("=" * 60)
-    log.info(f"Bexar County Foreclosure Scraper v21  (mode: {RUN_MODE})")
+    log.info(f"Bexar County Foreclosure Scraper v22  (mode: {RUN_MODE})")
     log.info("=" * 60)
 
     problems = []
@@ -1069,12 +1114,8 @@ def main():
         skipped      = 0
 
         with sync_playwright() as p:
-            browser  = p.chromium.launch(headless=True)
-            context  = browser.new_context(
-                viewport={"width": 1280, "height": 900},
-                user_agent=USER_AGENT,
-                locale="en-US",
-            )
+            browser  = launch_browser(p, use_proxy=False)
+            context  = new_context(browser)
             cad_page = context.new_page()
 
             for f in foreclosures:
@@ -1185,11 +1226,18 @@ def main():
             browser.close()
 
         if incomplete:
-            problems.append(
-                "INCOMPLETE COUNTY SCRAPE: a results page returned 0 rows before the "
-                "stop date was reached, so some recent filings were NOT scraped "
-                "(check the DIAG lines and debug screenshots)"
-            )
+            if COUNTY_STATE["blocked"]:
+                problems.append(
+                    "COUNTY SITE BLOCKED THIS MACHINE (HTTP 403): the county foreclosure "
+                    "site refuses this IP. Nothing was lost, the next successful run "
+                    "catches up. Run the scraper from your own PC, or set PROXY_URL"
+                )
+            else:
+                problems.append(
+                    "INCOMPLETE COUNTY SCRAPE: a results page returned 0 rows before the "
+                    "stop date was reached, so some recent filings were NOT scraped "
+                    "(check the DIAG lines and debug screenshots)"
+                )
         if CAD_STATE["disabled"]:
             problems.append(
                 "CAD SITE UNUSABLE: the CAD search failed repeatedly so CAD data could "
