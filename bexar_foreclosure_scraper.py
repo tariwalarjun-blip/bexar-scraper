@@ -1,5 +1,34 @@
 """
-Bexar County Foreclosure Scraper - v22
+Bexar County Foreclosure Scraper - v25
+
+Changes from v24:
+- NEW "inbox" workflow (the county site now blocks all automation with a Cloudflare
+  check). You copy the rows from the county results page in your normal browser and
+  paste them into the "New Filings" tab of the sheet, starting in cell A2. The script
+  reads each row in whatever column order it lands (first date = recorded, second
+  date = sale, last cell with a street address = address), applies all the same rules
+  as before (already in sheet / same dates / refile handling / CAD owner, LLC, single
+  family, min value), and writes the outcome into column Z of that row. Rows with
+  something in column Z are never processed twice.
+- RUN_MODE: "inbox" (default) = process pasted rows + CAD backfill
+            "full"   = county scrape (blocked right now) + inbox + backfill
+            "backfill" = only the CAD backfill
+- Date comparison ignores formatting (12/9/2026 == 12/09/2026).
+- Addresses like "STREET, CITY, TX 78112" are parsed too.
+- Runs fine on GitHub Actions: nothing in inbox mode touches the county site.
+
+Changes from v23:
+- The county site returns 403 to the automated browser even from a home PC, so
+  the browser can now be switched to the real Google Chrome install:
+    BROWSER_CHANNEL=chrome   (in .env)  uses installed Chrome instead of the bundled test browser
+    HEADLESS=false           (in .env)  shows the Chrome window (hardest to detect)
+  If the channel can't be launched it falls back to the bundled browser.
+
+Changes from v22:
+- Built for running many times a day (speed to lead). The backfill now tries each
+  row at most ONCE PER DAY, so hourly runs don't use up a row's 10 tries in a
+  morning. New rows that miss CAD are stamped as "tried today" so the backfill
+  doesn't immediately re-try them in the same run.
 
 Changes from v21:
 - The county site (publicsearch.us) answers HTTP 403 to GitHub's servers. v22:
@@ -55,19 +84,22 @@ load_dotenv()
 CREDENTIALS_FILE   = os.environ["GOOGLE_SHEETS_CREDENTIALS"]
 SHEET_ID           = os.environ.get("SHEET_ID", "1Z9l13Z62LuTJy2hP3ttlYJyWfK253eMvvtWQ5D0iLKo")
 ZAPIER_WEBHOOK_URL = os.environ.get("ZAPIER_WEBHOOK_URL", "")
-RUN_MODE           = os.environ.get("RUN_MODE", "full").strip().lower()
-if RUN_MODE not in ("full", "backfill"):
-    RUN_MODE = "full"
+RUN_MODE           = os.environ.get("RUN_MODE", "inbox").strip().lower()
+if RUN_MODE not in ("full", "inbox", "backfill"):
+    RUN_MODE = "inbox"
+INBOX_TAB          = os.environ.get("INBOX_TAB", "New Filings")
 
 SHEET_TAB          = "Sheet1"
 REFILE_TAB         = "Refile Log"
 MAX_DAYS_BACK      = 30
-MIN_APPRAISAL      = 80000
+MIN_APPRAISAL      = 35000
 PAGE_DELAY_SECONDS = 5
 
 MAX_BACKFILL_TRIES   = 10
 MAX_BACKFILL_PER_RUN = int(os.environ.get("BACKFILL_LIMIT", "40") or "40")
 CAD_FAIL_LIMIT       = 3
+BROWSER_CHANNEL      = os.environ.get("BROWSER_CHANNEL", "").strip()
+HEADLESS             = os.environ.get("HEADLESS", "true").strip().lower() != "false"
 
 # Optional proxy for the COUNTY site only, e.g. http://user:pass@host:port
 PROXY_URL    = os.environ.get("PROXY_URL", "").strip()
@@ -135,13 +167,31 @@ def parse_date(date_str):
 
 
 def parse_address(full_address):
-    parts  = [p.strip() for p in full_address.split(",")]
-    street = parts[0] if parts else full_address
-    city   = parts[1] if len(parts) > 1 else ""
-    state  = parts[2] if len(parts) > 2 else "TX"
-    zip_   = parts[3] if len(parts) > 3 else ""
-    state_map = {"TEXAS": "TX", "Texas": "TX"}
-    state = state_map.get(state.strip(), state.strip())
+    """
+    Parse from the right so unit numbers and missing zips don't shift the columns.
+    '1045 SHOOK AVE, #121, SAN ANTONIO, TEXAS, 78212' -> street keeps the unit.
+    """
+    parts = [p.strip() for p in full_address.split(",") if p.strip()]
+    state = "TX"
+    zip_  = ""
+    city  = ""
+    rest  = parts[:]
+
+    if rest:
+        m = re.match(r"^([A-Za-z]{2,5})\s+(\d{5})(?:-\d{4})?$", rest[-1])
+        if m:                                           # "TX 78112"
+            state, zip_ = m.group(1), m.group(2)
+            rest.pop()
+        elif re.match(r"^\d{5}(?:-\d{4})?$", rest[-1]):   # "78112"
+            zip_ = rest.pop()[:5]
+    if rest and rest[-1].upper() in ("TEXAS", "TX"):
+        state = rest.pop()
+    if len(rest) > 1:
+        city = rest.pop()
+
+    street = ", ".join(rest) if rest else full_address
+    if state.upper() == "TEXAS":
+        state = "TX"
     return street.strip().upper(), city.strip(), state.strip(), zip_.strip()
 
 
@@ -166,6 +216,7 @@ def match_key(street, zip_=""):
 
 
 def strip_street_suffix(street):
+    street = street.split(",")[0]          # drop ", #121" style unit parts
     tokens = street.upper().split()
     while tokens and tokens[-1] in STREET_SUFFIXES:
         tokens = tokens[:-1]
@@ -224,9 +275,11 @@ def cell_at(row, idx):
 
 def launch_browser(p, use_proxy=False):
     kwargs = {
-        "headless": True,
+        "headless": HEADLESS,
         "args": ["--disable-blink-features=AutomationControlled"],
     }
+    if BROWSER_CHANNEL:
+        kwargs["channel"] = BROWSER_CHANNEL
     if use_proxy and PROXY_URL:
         u = urlparse(PROXY_URL)
         proxy = {"server": f"{u.scheme}://{u.hostname}:{u.port}"}
@@ -235,7 +288,14 @@ def launch_browser(p, use_proxy=False):
             proxy["password"] = u.password or ""
         kwargs["proxy"] = proxy
         log.info(f"  Using proxy {u.hostname}:{u.port} for the county site")
-    return p.chromium.launch(**kwargs)
+    try:
+        return p.chromium.launch(**kwargs)
+    except Exception as e:
+        if "channel" in kwargs:
+            log.warning(f"  Could not launch '{BROWSER_CHANNEL}' ({e}); using bundled browser")
+            kwargs.pop("channel")
+            return p.chromium.launch(**kwargs)
+        raise
 
 
 def new_context(browser):
@@ -673,7 +733,11 @@ def row_to_webhook_payload(row):
 
 def append_row(sheet, address, recorded_date, sale_date, bexar_id, cad_data):
     row = build_row(address, recorded_date, sale_date, bexar_id, cad_data)
-    sheet.append_row(row, value_input_option="USER_ENTERED")
+    to_write = row
+    if not cad_data.get("owner_name"):
+        # CAD missed: stamp Z/AA so the backfill waits until tomorrow to re-try
+        to_write = row + ["", "0", datetime.now().strftime("%m/%d/%Y")]
+    sheet.append_row(to_write, value_input_option="USER_ENTERED")
     log.info(
         f"  New row: {row[0]} | {recorded_date} | {row[9]} | "
         f"owner={row[10] or 'none'} | CAD match={row[17]}"
@@ -689,7 +753,8 @@ def reset_dead_row(sheet, row_index, address, recorded_date, sale_date,
         [
             {"range": f"A{row_index}:X{row_index}", "values": [row]},
             # fresh start for the backfill counter
-            {"range": f"Z{row_index}:AA{row_index}", "values": [["0", ""]]},
+            {"range": f"Z{row_index}:AA{row_index}",
+             "values": [["0", datetime.now().strftime("%m/%d/%Y")]]},
         ],
         value_input_option="USER_ENTERED",
     )
@@ -761,6 +826,10 @@ def backfill_cad(sheet, refile_sheet, cad_page):
         if tries >= MAX_BACKFILL_TRIES:
             exhausted.append(street)
             continue
+
+        last_try = parse_date(cell_at(row, 26))      # AA: Last Backfill
+        if last_try and last_try.date() == today:
+            continue                                 # already tried today
 
         candidates.append({
             "row_index":   i,
@@ -1082,9 +1151,182 @@ def scrape_foreclosures(most_recent_date):
 # Main
 # ─────────────────────────────────────────────
 
+DATE_RE = re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}$")
+
+
+def norm_date(s):
+    """12/9/2026, 12/09/26 -> 12/09/2026 so dates compare cleanly."""
+    s = (s or "").strip()
+    for fmt in ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%m/%d/%Y")
+        except Exception:
+            pass
+    return s
+
+
+def get_inbox(wb):
+    try:
+        ws = wb.worksheet(INBOX_TAB)
+        if ws.col_count < 26:
+            ws.add_cols(26 - ws.col_count)
+        return ws
+    except Exception:
+        log.info(f"  Creating '{INBOX_TAB}' tab...")
+        ws = wb.add_worksheet(title=INBOX_TAB, rows=500, cols=26)
+        ws.batch_update([
+            {"range": "A1", "values": [["PASTE the county table rows here, starting in A2 (any column order)"]]},
+            {"range": "Z1", "values": [["Result (auto)"]]},
+        ])
+        return ws
+
+
+def read_inbox(ws):
+    """Rows pasted from A onward. Column Z (Result) empty = not processed yet."""
+    rows  = ws.get_all_values()
+    items = []
+    for i, row in enumerate(rows[1:], start=2):
+        if cell_at(row, 25):
+            continue
+        cells = [c.strip() for c in row[:25]]
+        if not any(cells):
+            continue
+
+        dates = [norm_date(v) for v in cells if DATE_RE.match(v)]
+        if len(dates) >= 2:
+            d0, d1 = parse_date(dates[0]), parse_date(dates[1])
+            if d0 and d1 and d1 < d0:        # pasted in the other order
+                dates[0], dates[1] = dates[1], dates[0]
+
+        # The address starts with a house number ("11610 VANCE JACKSON RD, ...").
+        # Rows where the county shows NO ADDRESS FOUND can't be used.
+        address = ""
+        if not any("NO ADDRESS FOUND" in v.upper() for v in cells):
+            for val in reversed(cells):
+                if val and not DATE_RE.match(val) and re.match(r"^\d+\s+[A-Za-z0-9]", val):
+                    address = val
+                    break
+
+        items.append({
+            "inbox_row":     i,
+            "address":       address,
+            "recorded_date": dates[0] if dates else "",
+            "sale_date":     dates[1] if len(dates) >= 2 else "",
+        })
+    return items
+
+
+def process_filing(f, existing, sheet, refile_sheet, cad_page):
+    """
+    Apply all the rules to one filing. Returns (code, message)
+    code is "new", "refile" or "skip".
+    """
+    street, city, state, zip_ = parse_address(f["address"])
+    key = match_key(street, zip_)
+    if not key:
+        return "skip", "IGNORED: no usable address in this row (NO ADDRESS FOUND?)"
+    if not f["recorded_date"]:
+        return "skip", "IGNORED: no recorded date found in this row"
+
+    new_rec     = norm_date(f["recorded_date"])
+    new_auction = norm_date(f["sale_date"])
+    row_data    = existing.get(key)
+
+    if row_data is None:
+        base = key.rsplit("|", 1)[0] + "|"
+        if key.endswith("|"):
+            # this filing has no zip: match a UNIQUE house number + street in the sheet
+            matches = [k for k in existing if k.startswith(base)]
+            if len(matches) == 1:
+                key      = matches[0]
+                row_data = existing[key]
+        else:
+            # the sheet row may have been stored without a zip
+            row_data = existing.get(base)
+            if row_data is not None:
+                key = base
+
+    # ── Already in the sheet ───────────────────────────────
+    if row_data is not None:
+        if row_data["row_index"] is None:
+            log.info(f"  Skip (already added earlier this run): {street}")
+            return "skip", "SKIPPED: already added earlier in this run"
+
+        existing_rec     = row_data["recorded_date"]
+        existing_auction = row_data["auction_date"]
+        dk_status        = row_data["dk_status"]
+        row_index        = row_data["row_index"]
+
+        if (norm_date(existing_rec) == new_rec and
+                norm_date(existing_auction) == new_auction):
+            log.info(f"  Skip (same dates): {street}")
+            return "skip", "SKIPPED: already in the sheet (same dates)"
+
+        log.info(
+            f"  Refile detected: {street} | "
+            f"auction {existing_auction} -> {new_auction} | DK: {dk_status}"
+        )
+
+        if dk_status == "DEAD":
+            cad_data = cad_lookup(cad_page, street)
+            if cad_data is None:
+                log.info(f"  Refile: still LLC/non-SF/low-value — keeping DEAD: {street}")
+                log_refile(refile_sheet, street, existing_rec, new_rec,
+                           existing_auction, new_auction, dk_status,
+                           "Kept DEAD — LLC/non-SF/below min value")
+                return "skip", "SKIPPED: refile, still LLC/non-SF/low value — kept DEAD"
+            bexar_id = generate_bexar_id(street, new_rec)
+            reset_dead_row(sheet, row_index, f["address"],
+                           new_rec, new_auction, bexar_id, cad_data)
+            log_refile(refile_sheet, street, existing_rec, new_rec,
+                       existing_auction, new_auction, dk_status,
+                       "Reset row — was DEAD, refiled as new lead")
+            return "refile", "REFILED: was DEAD, reset as a new lead"
+
+        if dk_status == "STATUS CHECK":
+            update_dates_and_reset_dk(sheet, row_index, new_rec, new_auction)
+            log_refile(refile_sheet, street, existing_rec, new_rec,
+                       existing_auction, new_auction, dk_status,
+                       "Updated dates + reset DK status to DK1")
+            return "refile", "REFILED: dates updated, DK status reset to DK1"
+
+        update_dates_only(sheet, row_index, new_rec, new_auction)
+        log_refile(refile_sheet, street, existing_rec, new_rec,
+                   existing_auction, new_auction, dk_status,
+                   f"Updated dates only — {dk_status}")
+        return "refile", f"REFILED: dates updated (DK status: {dk_status or 'blank'})"
+
+    # ── New lead ───────────────────────────────────────────
+    rec_dt = parse_date(new_rec)
+    if rec_dt and rec_dt < datetime.now() - timedelta(days=MAX_DAYS_BACK):
+        return "skip", f"SKIPPED: recorded more than {MAX_DAYS_BACK} days ago"
+
+    cad_data = cad_lookup(cad_page, street)
+
+    if cad_data is None:
+        log.info(f"  Skipped (LLC/non-SF/low-value): {street}")
+        return "skip", f"SKIPPED: LLC / not single family / under ${MIN_APPRAISAL:,}"
+
+    if cad_data == {}:
+        log.info(f"  CAD miss — creating row with address/dates only; backfill will retry: {street}")
+
+    bexar_id = generate_bexar_id(street, new_rec)
+    append_row(sheet, f["address"], new_rec, new_auction, bexar_id, cad_data)
+    existing[key] = {
+        "row_index":     None,   # appended this run
+        "dk_status":     "",
+        "recorded_date": new_rec,
+        "auction_date":  new_auction,
+    }
+    msg = "NEW LEAD added"
+    if not cad_data.get("owner_name"):
+        msg += " (CAD missed — will retry automatically)"
+    return "new", msg
+
+
 def main():
     log.info("=" * 60)
-    log.info(f"Bexar County Foreclosure Scraper v22  (mode: {RUN_MODE})")
+    log.info(f"Bexar County Foreclosure Scraper v25  (mode: {RUN_MODE})")
     log.info("=" * 60)
 
     problems = []
@@ -1102,121 +1344,59 @@ def main():
             f"Most recent date: {most_recent.strftime('%m/%d/%Y') if most_recent else 'none'}"
         )
 
-        if RUN_MODE == "backfill":
-            log.info("Backfill-only mode: skipping the county foreclosure scrape.")
-            foreclosures, incomplete = [], False
-        else:
-            foreclosures, incomplete = scrape_foreclosures(most_recent)
-        log.info(f"Records to process: {len(foreclosures)}")
+        filings    = []
+        incomplete = False
+        inbox_ws   = None
 
-        new_count    = 0
-        update_count = 0
-        skipped      = 0
+        if RUN_MODE == "full":
+            scraped, incomplete = scrape_foreclosures(most_recent)
+            filings += scraped
+        if RUN_MODE in ("full", "inbox"):
+            inbox_ws    = get_inbox(wb)
+            inbox_items = read_inbox(inbox_ws)
+            log.info(f"Inbox tab '{INBOX_TAB}': {len(inbox_items)} new row(s) to process")
+            filings += inbox_items
+        if RUN_MODE == "backfill":
+            log.info("Backfill-only mode: skipping county scrape and inbox.")
+
+        log.info(f"Filings to process: {len(filings)}")
+
+        counts = {"new": 0, "refile": 0, "skip": 0}
+        marks  = []
 
         with sync_playwright() as p:
             browser  = launch_browser(p, use_proxy=False)
             context  = new_context(browser)
             cad_page = context.new_page()
 
-            for f in foreclosures:
-                street, city, state, zip_ = parse_address(f["address"])
-                key = match_key(street, zip_)
-                if not key:
-                    continue
-
-                row_data = existing.get(key)
-
-                # ── DUPLICATE ──────────────────────────────────────────
-                if row_data is not None:
-                    if row_data["row_index"] is None:
-                        log.info(f"  Skip (already added earlier this run): {street}")
+            try:
+                for f in filings:
+                    try:
+                        code, msg = process_filing(f, existing, sheet, refile_sheet, cad_page)
+                    except Exception as e:
+                        # leave the inbox row unmarked so the next run tries it again
+                        log.warning(f"  Error processing '{f.get('address')}': {e}")
                         continue
 
-                    existing_rec     = row_data["recorded_date"]
-                    existing_auction = row_data["auction_date"]
-                    new_rec          = f["recorded_date"]
-                    new_auction      = f["sale_date"]
-                    dk_status        = row_data["dk_status"]
-                    row_index        = row_data["row_index"]
-
-                    if existing_rec == new_rec and existing_auction == new_auction:
-                        log.info(f"  Skip (same dates): {street}")
-                        continue
-
-                    log.info(
-                        f"  Refile detected: {street} | "
-                        f"auction {existing_auction} → {new_auction} | "
-                        f"DK: {dk_status}"
-                    )
-
-                    if dk_status == "DEAD":
-                        cad_data = cad_lookup(cad_page, street)
-
-                        if cad_data is None:
-                            log.info(f"  Refile: still LLC/non-SF/low-value — keeping DEAD: {street}")
-                            log_refile(refile_sheet, street, existing_rec, new_rec,
-                                       existing_auction, new_auction, dk_status,
-                                       "Kept DEAD — LLC/non-SF/below min value")
-                            skipped += 1
-                        else:
-                            bexar_id = generate_bexar_id(street, new_rec)
-                            reset_dead_row(
-                                sheet, row_index, f["address"],
-                                new_rec, new_auction, bexar_id, cad_data,
-                            )
-                            log_refile(refile_sheet, street, existing_rec, new_rec,
-                                       existing_auction, new_auction, dk_status,
-                                       "Reset row — was DEAD, refiled as new lead")
-                            update_count += 1
-
-                    elif dk_status == "STATUS CHECK":
-                        update_dates_and_reset_dk(sheet, row_index, new_rec, new_auction)
-                        log_refile(refile_sheet, street, existing_rec, new_rec,
-                                   existing_auction, new_auction, dk_status,
-                                   "Updated dates + reset DK status to DK1")
-                        update_count += 1
-
-                    else:
-                        update_dates_only(sheet, row_index, new_rec, new_auction)
-                        log_refile(refile_sheet, street, existing_rec, new_rec,
-                                   existing_auction, new_auction, dk_status,
-                                   f"Updated dates only — {dk_status}")
-                        update_count += 1
-
-                # ── NEW LEAD ───────────────────────────────────────────
-                else:
-                    cad_data = cad_lookup(cad_page, street)
-
-                    if cad_data is None:
-                        skipped += 1
-                        log.info(f"  Skipped (LLC/non-SF/low-value): {street}")
-                        time.sleep(1)
-                        continue
-
-                    if cad_data == {}:
-                        log.info(
-                            f"  CAD miss — creating row with address/dates only; "
-                            f"backfill will retry: {street}"
-                        )
-
-                    bexar_id = generate_bexar_id(street, f["recorded_date"])
-                    append_row(
-                        sheet, f["address"], f["recorded_date"],
-                        f["sale_date"], bexar_id, cad_data,
-                    )
-                    existing[key] = {
-                        "row_index":     None,   # appended this run
-                        "dk_status":     "",
-                        "recorded_date": f["recorded_date"],
-                        "auction_date":  f["sale_date"],
-                    }
-                    new_count += 1
-
-                time.sleep(2)
+                    counts[code] += 1
+                    if f.get("inbox_row"):
+                        stamp = datetime.now().strftime("%m/%d %I:%M %p")
+                        marks.append({"range": f"Z{f['inbox_row']}",
+                                      "values": [[f"{msg} — {stamp}"]]})
+                    if code in ("new", "refile"):
+                        time.sleep(2)
+            finally:
+                if marks and inbox_ws is not None:
+                    try:
+                        inbox_ws.batch_update(marks, value_input_option="USER_ENTERED")
+                        log.info(f"  Wrote results for {len(marks)} inbox row(s)")
+                    except Exception as e:
+                        log.warning(f"  Could not write inbox results: {e}")
 
             log.info("=" * 60)
             log.info(
-                f"County scrape done. {new_count} new | {update_count} refiled | {skipped} skipped"
+                f"Filings done. {counts['new']} new | {counts['refile']} refiled | "
+                f"{counts['skip']} skipped"
             )
             log.info("=" * 60)
 
@@ -1228,15 +1408,14 @@ def main():
         if incomplete:
             if COUNTY_STATE["blocked"]:
                 problems.append(
-                    "COUNTY SITE BLOCKED THIS MACHINE (HTTP 403): the county foreclosure "
-                    "site refuses this IP. Nothing was lost, the next successful run "
-                    "catches up. Run the scraper from your own PC, or set PROXY_URL"
+                    "COUNTY SITE BLOCKED THIS MACHINE (HTTP 403): the county site's bot "
+                    "check blocks automated browsers. Use the 'New Filings' tab instead "
+                    "(RUN_MODE=inbox)"
                 )
             else:
                 problems.append(
                     "INCOMPLETE COUNTY SCRAPE: a results page returned 0 rows before the "
-                    "stop date was reached, so some recent filings were NOT scraped "
-                    "(check the DIAG lines and debug screenshots)"
+                    "stop date was reached, so some recent filings were NOT scraped"
                 )
         if CAD_STATE["disabled"]:
             problems.append(
@@ -1245,7 +1424,6 @@ def main():
             )
 
         if problems:
-            # Everything that could be saved has been saved. Fail the run so it shows red.
             raise RuntimeError(" || ".join(problems))
 
     except Exception as e:
