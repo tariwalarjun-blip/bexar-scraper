@@ -1364,6 +1364,17 @@ def main():
         counts = {"new": 0, "refile": 0, "skip": 0}
         marks  = []
 
+        def write_marks():
+            """Write results to column Z of the inbox tab (called every 10 rows + at the end)."""
+            if not marks or inbox_ws is None:
+                return
+            try:
+                inbox_ws.batch_update(list(marks), value_input_option="USER_ENTERED")
+                log.info(f"  Wrote results for {len(marks)} inbox row(s)")
+                marks.clear()
+            except Exception as e:
+                log.warning(f"  Could not write inbox results: {e}")
+
         with sync_playwright() as p:
             browser  = launch_browser(p, use_proxy=False)
             context  = new_context(browser)
@@ -1383,15 +1394,12 @@ def main():
                         stamp = datetime.now().strftime("%m/%d %I:%M %p")
                         marks.append({"range": f"Z{f['inbox_row']}",
                                       "values": [[f"{msg} — {stamp}"]]})
+                        if len(marks) >= 10:
+                            write_marks()
                     if code in ("new", "refile"):
                         time.sleep(2)
             finally:
-                if marks and inbox_ws is not None:
-                    try:
-                        inbox_ws.batch_update(marks, value_input_option="USER_ENTERED")
-                        log.info(f"  Wrote results for {len(marks)} inbox row(s)")
-                    except Exception as e:
-                        log.warning(f"  Could not write inbox results: {e}")
+                write_marks()
 
             log.info("=" * 60)
             log.info(
